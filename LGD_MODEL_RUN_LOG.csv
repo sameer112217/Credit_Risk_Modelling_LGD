@@ -1,0 +1,2 @@
+model_run_id,base_table,model_type,notes,run_date,user_id
+LGD_RUN_2026_01_V1,CREDIT.LGD_MODEL_BASE_V1,OLS_GLM,Baseline LGD model. Approved by Model Risk.,2026-01-09,sameer1122@bcm.edu.pl

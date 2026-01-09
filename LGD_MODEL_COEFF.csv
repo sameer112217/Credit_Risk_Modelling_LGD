@@ -1,0 +1,8 @@
+variable,estimate
+Intercept,0.568707
+under_collateral_flag,-0.011934
+collateral_equipment,0.014084
+dpd_avg_last_12m,-0.000101
+months_30_plus_dpd,0.030832
+portfolio_mortgage,0.061923
+region_high_risk,0.000442

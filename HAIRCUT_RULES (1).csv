@@ -1,0 +1,6 @@
+collateral_type,haircut_rate
+CASH,0
+PROPERTY,0.25
+VEHICLE,0.35
+EQUIPMENT,0.5
+OTHER,0.4

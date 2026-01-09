@@ -1,0 +1,8 @@
+Dependent,Parameter,Estimate,StdErr,tValue,Probt
+lgd_net,Intercept,0.5687073849,0.00963268,59.04,<.0001
+lgd_net,under_collateral_fla,-.0119337055,0.00943216,-1.27,0.2061
+lgd_net,collateral_equipment,0.0140840917,0.01325175,1.06,0.2881
+lgd_net,dpd_avg_last_12m,-.0001006635,0.00027342,-0.37,0.7128
+lgd_net,months_30_plus_dpd,0.0308323221,0.00199102,15.49,<.0001
+lgd_net,portfolio_mortgage,0.0619230271,0.00941501,6.58,<.0001
+lgd_net,region_high_risk,0.0004424305,0.00641429,0.07,0.9450
