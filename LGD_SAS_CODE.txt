@@ -1,0 +1,1377 @@
+proc contents data=credit.loan_master varnum;
+run;
+
+proc contents data=credit.default_flag_base varnum;
+run;
+
+/* Loan Master */
+proc freq data=credit.loan_master;
+  tables portfolio secured_flag currency state region_id collateral_type / nocum;
+run;
+
+/* Monthly performance base */
+proc freq data=credit.default_flag_base;
+  tables portfolio currency state as_of_date / nocum;
+run;
+
+proc means data=credit.loan_master n nmiss mean min p5 p25 p50 p75 p95 max;
+  var limit_amount interest_rate collateral_value;
+run;
+
+/* Monthly performance ranges */
+
+proc means data=credit.default_flag_base n nmiss mean min p5 p25 p50 p75 p95 max;
+  var outstanding_principal accrued_interest fees interest_rate dpd;
+run;
+4.6 Build Default Event Flags and Event IDs in SAS
+
+4.6.1 Sort by Contract and Month
+
+data work.base_clean;
+    set credit.default_flag_base;
+    drop default_event_id default_event_flag default_date;
+run;
+
+proc sort data=work.base_clean;
+    by contract_id as_of_date;
+run;
+data credit.default_event_id_final;
+    set work.base_clean;
+    by contract_id;
+
+    retain prev_default event_id current_default_date;
+
+    if first.contract_id then do;
+        prev_default = 0;
+        event_id = 0;
+        current_default_date = .;
+    end;
+
+    /* TRUE entry into default: 0 -> 1 */
+    if default_flag=1 and prev_default=0 then do;
+        event_id + 1;
+        default_event_flag = 1;
+        current_default_date = as_of_date;
+    end;
+    else default_event_flag = 0;
+
+    /* carry the event_id only while in default */
+    if default_flag=1 then default_event_id = event_id;
+    else default_event_id = 0;
+
+    /* carry default_date only while in default */
+    if default_flag=1 then default_date_num = current_default_date;
+    else default_date_num = .;
+
+    prev_default = default_flag;
+
+    format default_date_num yymmdd10.;
+run;
+proc freq data=credit.default_event_id_final;
+    tables default_event_flag / nocum;
+run;
+proc freq data=credit.default_event_id_final;
+    where default_event_flag=1;
+    tables default_event_id / nocum;
+run;
+
+data credit.default_event_ead;
+  set credit.default_event_id_final;
+
+  ead_calc = sum(outstanding_principal, accrued_interest, fees);
+
+  if default_event_flag=1 then ead_at_default = ead_calc;
+  else ead_at_default = .;
+run;
+
+4.9.1 Validate EAD at default (entry months only)
+
+proc means data=credit.default_event_ead n mean min p25 p50 p75 p95 max;
+  where default_event_flag=1;
+  var ead_at_default limit_amount interest_rate dpd;
+run;
+
+proc means data=credit.default_event_ead n mean p25 p50 p75 p95;
+  where default_event_flag=1;
+  class portfolio;
+  var ead_at_default;
+run;
+
+SAS Code
+proc sql;
+    create table credit.lgd_default_base as
+    select
+        a.cust_id,
+        a.contract_id,
+        a.default_event_id,
+        a.default_date_num as default_date format=yymmdd10.,
+        a.portfolio,
+        b.secured_flag,
+        b.collateral_type,
+        b.collateral_value,
+        a.state,
+        a.region_id,
+        a.currency,
+        a.ead_at_default,
+        a.limit_amount,
+        a.interest_rate
+    from credit.default_event_ead a
+    left join credit.loan_master b
+        on a.contract_id = b.contract_id
+    where a.default_event_flag = 1;
+quit;
+proc contents data=credit.lgd_default_base;
+run;
+proc freq data=credit.lgd_default_base;
+    tables portfolio secured_flag default_event_id / nocum;
+run;
+
+proc means data=credit.lgd_default_base
+    n mean min p25 p50 p75 p95 max;
+    var ead_at_default limit_amount interest_rate collateral_value;
+run;
+
+data CREDIT.RECOVERY_CASHFLOW_BASE;
+    set CREDIT.LGD_DEFAULT_BASE;
+
+    retain recovery_date recovery_amount recovery_type months_since_default;
+
+    /* Example: staggered recovery behaviour */
+    if secured_flag = 1 then do;
+        recovery_date = intnx('month', default_date, 6, 'same');
+        recovery_amount = ead_at_default * ranuni(1234) * 0.60;
+        recovery_type = 'COLLATERAL';
+    end;
+    else do;
+        recovery_date = intnx('month', default_date, 12, 'same');
+        recovery_amount = ead_at_default * ranuni(4321) * 0.30;
+        recovery_type = 'CASH';
+    end;
+
+    months_since_default = intck('month', default_date, recovery_date);
+
+    format recovery_date yymmdd10.;
+run;
+proc means data=CREDIT.RECOVERY_CASHFLOW_BASE n mean p25 p50 p75 max;
+    var months_since_default recovery_amount;
+run;
+
+5.6.2 Recovery type distribution
+
+proc freq data=CREDIT.RECOVERY_CASHFLOW_BASE;
+    tables recovery_type secured_flag / nocum;
+run;
+
+data CREDIT.RECOVERY_DISCOUNTED;
+    set CREDIT.RECOVERY_CASHFLOW_BASE;
+
+    discount_factor =
+        (1 + interest_rate) ** (-months_since_default / 12);
+
+    recovery_pv = recovery_amount * discount_factor;
+run;
+
+5.8 Aggregate Recoveries per Default Event
+
+proc sql;
+    create table CREDIT.RECOVERY_SUMMARY as
+    select
+        contract_id,
+        default_event_id,
+        sum(recovery_pv) as total_recovery_pv
+    from CREDIT.RECOVERY_DISCOUNTED
+    group by contract_id, default_event_id;
+quit;
+proc sql;
+    create table CREDIT.LGD_OBSERVED_BASE as
+    select
+        a.*,
+        coalesce(b.total_recovery_pv, 0) as total_recovery_pv,
+        1 - (coalesce(b.total_recovery_pv, 0) / a.ead_at_default)
+            as lgd_observed
+    from CREDIT.LGD_DEFAULT_BASE a
+    left join CREDIT.RECOVERY_SUMMARY b
+        on a.contract_id = b.contract_id
+       and a.default_event_id = b.default_event_id;
+quit;
+proc means data=CREDIT.LGD_OBSERVED_BASE min p5 p25 p50 p75 p95 max;
+    var lgd_observed;
+run;
+proc means data=CREDIT.LGD_OBSERVED_BASE mean;
+    class portfolio;
+    var lgd_observed;
+run;
+proc freq data=credit.lgd_default_base;
+    tables collateral_type secured_flag / missing;
+run;
+
+proc freq data=credit.lgd_default_base;
+    tables collateral_type secured_flag / missing;
+run;
+proc freq data=credit.lgd_default_base;
+    tables secured_flag;
+run;
+proc freq data=credit.lgd_default_base;
+    tables portfolio;
+run;
+data credit.lgd_recovery_timing;
+    set credit.recovery_cashflow_base;
+
+    /* Months between default and recovery */
+    months_since_default = intck(
+        'month',
+        default_date,
+        recovery_date
+    );
+
+    /* Safety: no negative timing */
+    if months_since_default < 0 then months_since_default = 0;
+run;
+proc sql;
+    create table credit.recovery_with_rate as
+    select
+        a.*,
+        b.default_date,
+        b.interest_rate as eir format=best12.
+    from credit.recovery_cashflow_base a
+    left join credit.lgd_default_base b
+        on a.contract_id = b.contract_id;
+quit;
+
+data credit.recovery_discounted;
+    set credit.recovery_with_rate;
+
+    /* Months since default */
+    months_since_default = intck('month', default_date, recovery_date);
+    if months_since_default < 0 then months_since_default = 0;
+
+    /* Convert to years */
+    time_in_years = months_since_default / 12;
+
+    /* Convert interest rate to decimal if stored as % */
+    if eir > 1 then eir = eir / 100;
+
+    /* Policy fallback if missing */
+    if missing(eir) then eir = 0.10;
+
+    /* Present Value */
+    pv_recovery = recovery_amount / ((1 + eir) ** time_in_years);
+run;
+proc summary data=credit.recovery_discounted nway;
+    class contract_id;
+    var recovery_amount pv_recovery;
+    output out=credit.recovery_summary
+        sum(recovery_amount)=total_nominal_recovery
+        sum(pv_recovery)=total_pv_recovery;
+run;
+proc means data=credit.recovery_discounted n nmiss min p50 max;
+    var eir months_since_default pv_recovery recovery_amount;
+run;
+
+proc print data=credit.recovery_discounted(obs=20);
+run;
+
+proc summary data=credit.recovery_discounted nway;
+    class contract_id;
+    var pv_recovery recovery_amount;
+    output out=credit.recovery_summary
+        sum(pv_recovery)=total_pv_recovery
+        sum(recovery_amount)=total_nominal_recovery;
+run;
+data credit.haircut_rules;
+    length collateral_type $9;
+    input collateral_type $ haircut_rate;
+datalines;
+CASH        0.00
+PROPERTY    0.25
+VEHICLE     0.35
+EQUIPMENT   0.50
+OTHER       0.40
+;
+run;
+proc sql;
+    create table credit.lgd_default_with_haircut as
+    select
+        a.*,
+        coalesce(b.haircut_rate, 0.40) as haircut_rate
+    from credit.lgd_default_base a
+    left join credit.haircut_rules b
+        on a.collateral_type = b.collateral_type;
+quit;
+
+data credit.lgd_default_with_haircut;
+    set credit.lgd_default_with_haircut;
+
+    collateral_adj = collateral_value * (1 - haircut_rate);
+
+    /* Unsecured override */
+    if secured_flag = 0 then collateral_adj = 0;
+run;
+
+data credit.recovery_net_discounted;
+    set credit.recovery_discounted;
+
+    /* Cost rates (example policy) */
+    if recovery_type = 'COLLATERAL' then cost_rate = 0.08;  /* auction/legal fees */
+    else cost_rate = 0.03;                                  /* cash settlement handling */
+
+    cost_amount = recovery_amount * cost_rate;
+
+    /* Discount cost using same timing and rate */
+    pv_cost = cost_amount / ((1 + eir) ** time_in_years);
+
+    /* Net PV recovery per cashflow */
+    pv_recovery_net = pv_recovery - pv_cost;
+run;
+proc summary data=credit.recovery_net_discounted nway;
+    class contract_id;
+    var pv_recovery pv_cost pv_recovery_net recovery_amount;
+    output out=credit.recovery_net_summary
+        sum(pv_recovery)=total_pv_recovery
+        sum(pv_cost)=total_pv_cost
+        sum(pv_recovery_net)=total_pv_recovery_net
+        sum(recovery_amount)=total_nominal_recovery;
+run;
+proc sql;
+    create table credit.lgd_final_net as
+    select
+        d.contract_id,
+        d.cust_id,
+        d.portfolio,
+        d.secured_flag,
+        d.ead_at_default,
+        d.collateral_value,
+        d.interest_rate,
+        d.collateral_type,
+        d.state,
+        d.currency,
+        d.region_id,
+        d.limit_amount,
+        d.collateral_adj,
+        r.total_pv_recovery,
+        r.total_pv_cost,
+        r.total_pv_recovery_net
+    from credit.lgd_default_with_haircut d
+    left join credit.recovery_net_summary r
+        on d.contract_id = r.contract_id;
+quit;
+
+data credit.lgd_final_net;
+    set credit.lgd_final_net;
+
+    /* Missing recoveries => assume 0 */
+    if missing(total_pv_recovery_net) then total_pv_recovery_net = 0;
+
+    /* Optional: cap net PV recovery to EAD */
+    net_pv_recovery_capped = min(total_pv_recovery_net, ead_at_default);
+
+    /* Final net LGD */
+    lgd_net = 1 - (net_pv_recovery_capped / ead_at_default);
+
+    /* Boundaries */
+    if lgd_net < 0 then lgd_net = 0;
+    if lgd_net > 1 then lgd_net = 1;
+run;
+data credit.restructure_events;
+    set credit.lgd_final_net(keep=contract_id default_date portfolio);
+    length restructure_type $25;
+    format restructure_date yymmdd10.;
+
+    /* Approx. 10% restructure rate */
+    if ranuni(12345) < 0.10 then do;
+
+        /* Restructure occurs before default */
+        restructure_date = default_date - ceil(30 + ranuni(12345)*150);
+
+        /* Assign restructure type */
+        p = ranuni(12345);
+        if p < 0.50 then restructure_type = 'TENURE_EXTENSION';
+        else if p < 0.80 then restructure_type = 'INTEREST_REDUCTION';
+        else restructure_type = 'SETTLEMENT';
+
+        output;
+    end;
+run;
+
+
+proc sql;
+    create table credit.lgd_final_with_restructure as
+    select
+        a.*,
+        case when b.contract_id is not null then 1 else 0 end as restructure_flag,
+        b.restructure_type,
+        b.restructure_date
+    from credit.lgd_final_net a
+    left join credit.restructure_events b
+        on a.contract_id = b.contract_id;
+quit;
+data credit.lgd_final_with_restructure;
+    set credit.lgd_final_with_restructure;
+
+    lgd_adj = lgd_net;
+    if restructure_flag = 1 then lgd_adj = min(lgd_net + 0.01, 1);
+run;
+
+data credit.lgd_final_net;
+    set credit.lgd_final_net;
+
+    /* Handle missing recovery */
+    if missing(total_pv_recovery_net) then
+        total_pv_recovery_net = 0;
+
+    /* Cap recovery at exposure */
+    net_pv_recovery_capped = min(total_pv_recovery_net, ead_at_default);
+
+    /* Observed Net LGD */
+    lgd_net = 1 - (net_pv_recovery_capped / ead_at_default);
+
+    /* Enforce bounds */
+    if lgd_net < 0 then lgd_net = 0;
+    if lgd_net > 1 then lgd_net = 1;
+run;
+/*=============================================================
+  CHAPTER 13 – SET 1 (SAVE IN CREDIT LIB)
+  Input : CREDIT.LGD_FINAL_WITH_RESTRUCTURE
+  Output: CREDIT.LGD_CH13_SET1
+=============================================================*/
+
+data work.lgd_ch13_base;
+    set credit.lgd_final_with_restructure;
+run;
+
+data work.lgd_feat_collateral;
+    set work.lgd_ch13_base;
+
+    /* Collateral coverage & gaps */
+    if ead_at_default > 0 then do;
+        collateral_to_ead_ratio = collateral_adj / ead_at_default;
+        collateral_gap_amt      = ead_at_default - collateral_adj;
+        collateral_gap_ratio    = (ead_at_default - collateral_adj) / ead_at_default;
+    end;
+    else do;
+        collateral_to_ead_ratio = .;
+        collateral_gap_amt      = .;
+        collateral_gap_ratio    = .;
+    end;
+
+    over_collateral_flag  = (collateral_adj >= ead_at_default);
+    under_collateral_flag = (collateral_adj <  ead_at_default);
+
+    /* Collateral type flags */
+    collateral_property  = (upcase(collateral_type)='PROPERTY');
+    collateral_vehicle   = (upcase(collateral_type)='VEHICLE');
+    collateral_equipment = (upcase(collateral_type)='EQUIPMENT');
+run;
+
+data work.lgd_feat_recovery;
+    set work.lgd_feat_collateral;
+
+    /* PV recovery efficiency */
+    if ead_at_default > 0 then pv_recovery_to_ead = net_pv_recovery_capped / ead_at_default;
+    else pv_recovery_to_ead = .;
+
+    high_recovery_flag = (pv_recovery_to_ead >= 0.50);
+    low_recovery_flag  = (pv_recovery_to_ead <  0.20);
+run;
+
+data credit.lgd_ch13_set1;
+    set work.lgd_feat_recovery;
+
+    /* Months between restructure and default */
+    if restructure_flag=1 and not missing(restructure_date) and not missing(default_date) then
+        months_restr_to_def = intck('month', restructure_date, default_date);
+    else months_restr_to_def = .;
+
+    /* Restructure interaction */
+    restructure_x_secured = restructure_flag * secured_flag;
+
+    /* Intentional duplicates (bank reality / for Chapter 14) */
+    collateral_to_ead_ratio_v2 = collateral_to_ead_ratio;
+    pv_recovery_ratio_alt      = pv_recovery_to_ead;
+run;
+
+/* Quick check */
+proc contents data=credit.lgd_ch13_set1 varnum; run;
+/*=============================================================
+  CHAPTER 13 – SET 2 (DIRECTLY FROM CREDIT, NO WORK)
+  Input : CREDIT.LGD_CH13_SET1
+  Output: CREDIT.LGD_CH13_SET2
+  Adds  : Segmentation, EAD scaling, portfolio interactions
+=============================================================*/
+
+data credit.lgd_ch13_set2;
+    set credit.lgd_ch13_set1;
+
+    length ead_bucket $12;
+
+    /*-------------------------------
+      (16) EAD scaling variables
+    --------------------------------*/
+    if ead_at_default > 0 then ead_log = log(ead_at_default);
+    else ead_log = .;
+
+    /* (17) EAD bucket – realistic bands */
+    if ead_at_default <= 0 then ead_bucket = 'UNKNOWN';
+    else if ead_at_default <  5000   then ead_bucket = 'B1_<5K';
+    else if ead_at_default <  25000  then ead_bucket = 'B2_5-25K';
+    else if ead_at_default <  100000 then ead_bucket = 'B3_25-100K';
+    else if ead_at_default <  300000 then ead_bucket = 'B4_100-300K';
+    else ead_bucket = 'B5_300K+';
+
+    /* (18) Large exposure flag */
+    large_exposure_flag = (ead_at_default >= 100000);
+
+    /*-------------------------------
+      (19–23) Portfolio segmentation
+      Based on your values:
+      AUTO_LOAN, CREDIT_CA, MORTGAGE, PERSONAL_, SME_SECUR, SME_UNSEC
+    --------------------------------*/
+    portfolio_auto       = (portfolio = 'AUTO_LOAN');
+    portfolio_mortgage   = (portfolio = 'MORTGAGE');
+    portfolio_personal   = (portfolio = 'PERSONAL_');
+    portfolio_credit_ca  = (portfolio = 'CREDIT_CA');
+    portfolio_sme        = (portfolio in ('SME_SECUR','SME_UNSEC'));
+
+    portfolio_sme_sec    = (portfolio = 'SME_SECUR');
+    portfolio_sme_unsec  = (portfolio = 'SME_UNSEC');
+
+    /*-------------------------------
+      (24–26) Portfolio × secured / coverage interactions
+    --------------------------------*/
+    secured_x_ead_ratio = secured_flag * collateral_to_ead_ratio;
+
+    unsecured_large_exposure = (secured_flag=0 and ead_at_default >= 100000);
+
+    /* portfolio × secured behaviour */
+    port_mtg_x_sec   = portfolio_mortgage * secured_flag;
+    port_auto_x_sec  = portfolio_auto     * secured_flag;
+    port_cc_x_unsec  = portfolio_credit_ca * (1-secured_flag);
+    port_pl_x_unsec  = portfolio_personal  * (1-secured_flag);
+    port_sme_x_sec   = portfolio_sme_sec   * secured_flag;
+    port_sme_x_unsec = portfolio_sme_unsec * (1-secured_flag);
+
+    /*-------------------------------
+      (27) Region risk segmentation
+      NOTE: Replace 'SOUTH' after you confirm high-risk regions.
+    --------------------------------*/
+    region_high_risk = (upcase(region_id) in ('SOUTH'));
+
+    /*-------------------------------
+      (28) Foreign currency flag
+      NOTE: If AED is not your base currency, change it.
+    --------------------------------*/
+    foreign_currency_flag = (upcase(currency) ne 'AED');
+
+    /*-------------------------------
+      (29) Property-secured explicit flag
+    --------------------------------*/
+    secured_property_flag = (secured_flag=1 and upcase(collateral_type)='PROPERTY');
+
+    /*-------------------------------
+      Optional: Intentional duplicates for Chapter 14 realism
+    --------------------------------*/
+    ead_log_v2          = ead_log;
+    large_exposure_v2   = large_exposure_flag;
+run;
+
+/* Quick check */
+proc contents data=credit.lgd_ch13_set2 varnum; run;
+SAS Code 
+
+/*=============================================================
+ SET 3 (DPD SEVERITY METRICS) – CLOSEST TO REALITY
+
+/*=============================================================
+  OPTION A (FULL WORKING END-TO-END CODE)
+  Generate realistic dpd_m1–dpd_m12 for LGD contracts
+  Build DPD severity block (DATA STEP, NOT PROC SQL "OF" syntax)
+  Rebuild CREDIT.LGD_CH13_SET3 with active DPD variables + flags + duplicates
+
+  INPUT  : CREDIT.LGD_CH13_SET2
+  OUTPUT : CREDIT.LOAN_PERFORMANCE
+           CREDIT._DPD_BLOCK_CH13
+           CREDIT.LGD_CH13_SET3
+=============================================================*/
+
+%let base = credit.lgd_ch13_set2;
+
+/*-------------------------------------------------------------
+  0) Cleanup (safe)
+-------------------------------------------------------------*/
+proc datasets lib=credit nolist;
+  delete _dpd_block_ch13 lgd_ch13_set3;
+quit;
+
+proc datasets lib=work nolist;
+  delete _dpd_driver;
+quit;
+
+/*-------------------------------------------------------------
+  1) Build driver base (988 contracts)
+-------------------------------------------------------------*/
+proc sort data=&base out=work._dpd_driver;
+  by contract_id;
+run;
+
+data work._dpd_driver;
+  set work._dpd_driver;
+
+  /* Defaults */
+  if missing(pv_recovery_to_ead) then pv_recovery_to_ead = 0;
+  if missing(lgd_net) then lgd_net = 0.80;
+
+  /* Severity score: higher => worse delinquency path */
+  severity_score =
+      0.55 * lgd_net
+    + 0.30 * (1 - min(max(pv_recovery_to_ead,0),1))
+    + 0.15 * (1 - secured_flag);
+
+  /* Portfolio adjustments (explicit assignment; avoids unicode errors) */
+  if portfolio = 'CREDIT_CA'       then severity_score = severity_score + 0.10;
+  else if portfolio = 'PERSONAL_'  then severity_score = severity_score + 0.06;
+  else if portfolio = 'SME_UNSEC'  then severity_score = severity_score + 0.08;
+  else if portfolio = 'AUTO_LOAN'  then severity_score = severity_score + 0.03;
+  else if portfolio = 'MORTGAGE'   then severity_score = severity_score - 0.05;
+  else if portfolio = 'SME_SECUR'  then severity_score = severity_score - 0.02;
+
+  /* Restructure bump */
+  if restructure_flag = 1 then severity_score = severity_score + 0.05;
+
+  /* Clamp */
+  if severity_score < 0 then severity_score = 0;
+  if severity_score > 1.2 then severity_score = 1.2;
+run;
+
+/*-------------------------------------------------------------
+  2) Rebuild CREDIT.LOAN_PERFORMANCE cleanly (NO MERGE)
+     This avoids:
+       - default_date type conflicts
+       - dpd variable name collisions
+-------------------------------------------------------------*/
+data credit.loan_performance;
+  set work._dpd_driver;
+
+  call streaminit(20260106);
+
+  array dpd_arr[12] dpd_m1-dpd_m12;
+
+  /* Map severity score to severity level */
+  if severity_score < 0.35 then sev=0;
+  else if severity_score < 0.60 then sev=1;
+  else if severity_score < 0.85 then sev=2;
+  else sev=3;
+
+  /* Base, slope, volatility by severity */
+  select (sev);
+    when (0) do; base=0;   slope=0.5;  vol=6;   cap=25;  cure_p=0.35; end;
+    when (1) do; base=8;   slope=2.0;  vol=10;  cap=60;  cure_p=0.25; end;
+    when (2) do; base=20;  slope=5.0;  vol=14;  cap=110; cure_p=0.18; end;
+    otherwise do; base=35; slope=8.0;  vol=18;  cap=180; cure_p=0.12; end;
+  end;
+
+  /* Adjustments by secured/portfolio */
+  if secured_flag=1 then do; base=base-5; slope=slope*0.90; end;
+  if portfolio='MORTGAGE' then do; base=base-6; slope=slope*0.85; end;
+  if portfolio in ('CREDIT_CA','SME_UNSEC') then do; base=base+5; slope=slope*1.05; end;
+
+  prev=0;
+
+  do m=1 to 12;
+
+    cure = (rand('uniform') < cure_p);
+    eps  = rand('normal',0,vol);
+    raw  = base + slope*m + eps;
+
+    /* occasional spikes for higher severity */
+    if sev>=2 and rand('uniform')<0.12 then raw = raw + 30 + 40*rand('uniform');
+
+    if cure then dpd_arr[m] = max(0, round(prev*rand('uniform')*0.40));
+    else dpd_arr[m] = max(0, round(raw));
+
+    /* cap */
+    if dpd_arr[m] > cap then dpd_arr[m] = cap;
+
+    /* persistence */
+    if dpd_arr[m] < prev and not cure and rand('uniform')<0.70 then
+      dpd_arr[m] = round(0.70*prev + 0.30*dpd_arr[m]);
+
+    prev = dpd_arr[m];
+  end;
+
+  drop m base slope vol cap cure_p cure eps raw prev sev severity_score;
+run;
+
+/*-------------------------------------------------------------
+  3) Build DPD severity block (DATA STEP with array)
+     (This replaces invalid PROC SQL "max(of ...)" syntax)
+-------------------------------------------------------------*/
+data credit._dpd_block_ch13;
+  set credit.loan_performance;
+
+  array d[12] dpd_m1-dpd_m12;
+
+  dpd_max_pre_default = .;
+  dpd_sum_12m         = 0;
+  dpd_cnt_12m         = 0;
+  months_30_plus_dpd  = 0;
+  months_60_plus_dpd  = 0;
+  months_90_plus_dpd  = 0;
+
+  do i=1 to 12;
+    if not missing(d[i]) then do;
+
+      if missing(dpd_max_pre_default) or d[i] > dpd_max_pre_default then
+        dpd_max_pre_default = d[i];
+
+      dpd_sum_12m + d[i];
+      dpd_cnt_12m + 1;
+
+      if d[i] >= 30 then months_30_plus_dpd + 1;
+      if d[i] >= 60 then months_60_plus_dpd + 1;
+      if d[i] >= 90 then months_90_plus_dpd + 1;
+
+    end;
+  end;
+
+  if dpd_cnt_12m > 0 then dpd_avg_last_12m = dpd_sum_12m / dpd_cnt_12m;
+  else dpd_avg_last_12m = .;
+
+  keep contract_id
+       dpd_max_pre_default dpd_avg_last_12m
+       months_30_plus_dpd months_60_plus_dpd months_90_plus_dpd;
+run;
+
+/*-------------------------------------------------------------
+  4) Join DPD block to LGD base => SET-3
+-------------------------------------------------------------*/
+proc sql;
+  create table credit.lgd_ch13_set3 as
+  select a.*,
+         b.dpd_max_pre_default,
+         b.dpd_avg_last_12m,
+         b.months_30_plus_dpd,
+         b.months_60_plus_dpd,
+         b.months_90_plus_dpd
+  from &base a
+  left join credit._dpd_block_ch13 b
+    on a.contract_id = b.contract_id;
+quit;
+
+/*-------------------------------------------------------------
+  5) Create flags + interactions + intentional duplicates
+-------------------------------------------------------------*/
+data credit.lgd_ch13_set3;
+  set credit.lgd_ch13_set3;
+
+  /* DPD flags */
+  high_dpd_severity_flag     = (dpd_max_pre_default >= 90);
+  moderate_dpd_flag          = (dpd_max_pre_default >= 60 and dpd_max_pre_default < 90);
+  chronic_90plus_flag        = (months_90_plus_dpd >= 3);
+
+  /* Simple deterioration proxy using coverage (optional) */
+  /* If you want your earlier rule back, keep this: */
+  rapid_deterioration_flag   = (months_60_plus_dpd >= 2 and months_90_plus_dpd >= 1);
+
+  /* Interactions */
+  high_dpd_x_unsec = high_dpd_severity_flag * (1-secured_flag);
+  restr_x_high_dpd = restructure_flag * high_dpd_severity_flag;
+
+  /* Intentional duplicates (Chapter 14 pruning demo) */
+  dpd_max_pre_def_alt    = dpd_max_pre_default;
+  months_90_plus_dpd_v2  = months_90_plus_dpd;
+run;
+
+/*-------------------------------------------------------------
+  6) Proof checks
+-------------------------------------------------------------*/
+title "PROOF-1: DPD variables populated (N/NMISS + percentiles)";
+proc means data=credit.lgd_ch13_set3 n nmiss min p25 p50 p75 p90 p99 max;
+  var dpd_max_pre_default dpd_avg_last_12m months_30_plus_dpd months_60_plus_dpd months_90_plus_dpd;
+run;
+
+title "PROOF-2: LGD separation by DPD severity (flag=1 should have higher LGD)";
+proc means data=credit.lgd_ch13_set3 mean p50 p75 p90;
+  class high_dpd_severity_flag;
+  var lgd_net;
+run;
+
+title "PROOF-3: LGD by months_90_plus_dpd (should generally rise with chronic delinquency)";
+proc means data=credit.lgd_ch13_set3 mean p50 p75 p90;
+  class months_90_plus_dpd;
+  var lgd_net;
+run;
+
+title;
+proc rank data=credit.lgd_ch13_set3
+          out=work.lgd_ranked
+          groups=5;
+    var collateral_to_ead_ratio;
+    ranks coll_to_ead_q;
+run;
+/* STEP 1A: Inventory */
+proc contents data=credit.lgd_ch13_set3 varnum;
+run;
+
+/* STEP 1B: Numeric missingness */
+proc means data=credit.lgd_ch13_set3 n nmiss;
+    var _numeric_;
+run;
+
+/* STEP 1C: Categorical sanity */
+proc freq data=credit.lgd_ch13_set3;
+    tables portfolio secured_flag collateral_type region_id currency restructure_flag / missing;
+run;
+proc means data=credit.lgd_ch13_set3 min p1 p5 p25 p50 p75 p90 p95 p99 max;
+    var ead_at_default collateral_adj collateral_to_ead_ratio collateral_gap_ratio
+        pv_recovery_to_ead dpd_max_pre_default months_30_plus_dpd months_60_plus_dpd
+        months_90_plus_dpd lgd_net;
+run;
+/* STEP 2A: Correlation check (focus on numeric engineered variables) */
+proc corr data=credit.lgd_ch13_set3 pearson nosimple;
+    var ead_at_default ead_log ead_log_v2 large_exposure_flag large_exposure_v2
+        collateral_adj collateral_to_ead_ratio collateral_to_ead_ratio_v2
+        collateral_gap_amt collateral_gap_ratio
+        over_collateral_flag under_collateral_flag secured_x_ead_ratio
+        pv_recovery_to_ead pv_recovery_ratio_alt high_recovery_flag low_recovery_flag
+        dpd_max_pre_default dpd_max_pre_def_alt dpd_avg_last_12m
+        months_30_plus_dpd months_60_plus_dpd months_90_plus_dpd months_90_plus_dpd_v2
+        high_dpd_severity_flag moderate_dpd_flag chronic_90plus_flag rapid_deterioration_flag;
+run;
+proc freq data=credit.lgd_ch13_set3;
+    tables over_collateral_flag under_collateral_flag high_recovery_flag low_recovery_flag
+           high_dpd_severity_flag moderate_dpd_flag chronic_90plus_flag rapid_deterioration_flag
+           region_high_risk secured_property_flag unsecured_large_exposure restructure_flag / missing;
+run;
+
+data credit.lgd_ch15_model_step4;
+    set credit.lgd_ch15_reduced_step3;
+
+    /* ---------------------------
+       FINAL DROPS (why we drop):
+       1) Remove ID-like or non-modelling fields (keep only for joins)
+       2) Remove leakage candidates if any exist
+       3) Remove redundant chars if using dummies (or keep chars and drop dummies)
+       --------------------------- */
+
+    /* Example: keep contract_id & cust_id for traceability, but do not use in model */
+    /* (So we keep them in dataset, but exclude in PROC MODEL step) */
+
+    /* Drop variables not used / redundant / unstable */
+    drop currency region_id portfolio_sme
+         total_pv_recovery_net net_pv_recovery_capped
+         pv_recovery_to_ead high_recovery_flag low_recovery_flag;
+run;
+
+/* Recheck key frequencies */
+proc freq data=credit.lgd_ch15_model_step4;
+    tables secured_flag restructure_flag region_high_risk
+           collateral_property collateral_vehicle collateral_equipment
+           large_exposure_flag secured_property_flag
+           high_dpd_severity_flag moderate_dpd_flag chronic_90plus_flag rapid_deterioration_flag / missing;
+run;
+proc glmselect data=credit.lgd_ch15_model_step4 plots=none;
+    class collateral_type ead_bucket restructure_type;
+    model lgd_net =
+        secured_flag collateral_adj collateral_to_ead_ratio collateral_gap_amt collateral_gap_ratio
+        under_collateral_flag collateral_property collateral_vehicle collateral_equipment
+        secured_property_flag secured_x_ead_ratio
+        ead_log large_exposure_flag
+        dpd_max_pre_default dpd_avg_last_12m months_30_plus_dpd months_60_plus_dpd months_90_plus_dpd
+        high_dpd_severity_flag moderate_dpd_flag chronic_90plus_flag rapid_deterioration_flag
+        restructure_flag months_restr_to_def restructure_x_secured restr_x_high_dpd
+        portfolio_auto portfolio_mortgage portfolio_personal portfolio_credit_ca
+        portfolio_sme_sec portfolio_sme_unsec
+        port_mtg_x_sec port_auto_x_sec port_cc_x_unsec port_pl_x_unsec
+        port_sme_x_sec port_sme_x_unsec
+        region_high_risk
+        / selection=stepwise(select=sl) stats=all;
+run;
+proc means data=credit.lgd_stability_base
+           mean p50 p75 p90;
+    class default_year;
+    var net_pv_recovery_capped lgd_net;
+run;
+proc means data=credit.lgd_stability_base
+           mean p10 p25 p50 p75 p90 p99;
+    class default_year;
+    var pv_recovery_to_ead;
+run;
+proc means data=credit.lgd_stability_base
+           mean p50 p75 p90;
+    class restructure_flag;
+    var lgd_net;
+run;
+data credit.lgd_model_base_v1;
+    set credit.lgd_ch15_model_step4;
+    model_run_id = "LGD_RUN_20260107_V1";
+    run_date = today();
+    format run_date yymmdd10.;
+run;
+proc glm data=credit.lgd_model_base_v1;
+    class collateral_type ead_bucket restructure_type;
+    model lgd_net =
+        under_collateral_flag
+        collateral_equipment
+        dpd_avg_last_12m
+        months_30_plus_dpd
+        portfolio_mortgage
+        region_high_risk
+    / solution;
+    output out=work.lgd_glm_scored p=lgd_pred_ols r=lgd_resid_ols;
+run;
+quit;
+data work.lgd_logit_base;
+    set credit.lgd_model_base_v1;
+
+    /* Avoid exact 0 or 1 */
+    eps = 0.0001;
+    lgd_smooth = min(max(lgd_net, eps), 1-eps);
+
+    /* Logit transform */
+    lgd_logit = log(lgd_smooth / (1-lgd_smooth));
+run;
+proc reg data=work.lgd_logit_base;
+    model lgd_logit =
+        under_collateral_flag
+        collateral_equipment
+        dpd_avg_last_12m
+        months_30_plus_dpd
+        portfolio_mortgage
+        region_high_risk;
+    output out=work.lgd_logit_scored p=lgd_logit_pred;
+run;
+quit;
+data credit.lgd_logit_final;
+    set work.lgd_logit_scored;
+
+    lgd_pred_logit = exp(lgd_logit_pred) / (1 + exp(lgd_logit_pred));
+
+    /* Safety cap (auditor-friendly) */
+    lgd_pred_logit = min(max(lgd_pred_logit, 0), 1);
+run;
+
+data work.lgd_twostage;
+    set credit.lgd_ch15_model_step4;
+    high_lgd_flag = (lgd_net >= 0.80);
+run;
+
+proc logistic data=work.lgd_twostage;
+    class collateral_type ead_bucket restructure_type / param=ref;
+    model high_lgd_flag(event='1') =
+        under_collateral_flag collateral_equipment dpd_avg_last_12m
+        months_30_plus_dpd portfolio_mortgage region_high_risk;
+    output out=work.lgd_stage1 pred=p_high_lgd;
+run;
+
+proc glm data=work.lgd_twostage;
+    where lgd_net >= 0.80;
+    class collateral_type ead_bucket restructure_type;
+    model lgd_net =
+        under_collateral_flag collateral_equipment dpd_avg_last_12m
+        months_30_plus_dpd portfolio_mortgage region_high_risk;
+    output out=work.lgd_stage2 p=lgd_amt_pred;
+run;
+quit;
+
+proc means data=work.lgd_twostage mean;
+    where high_lgd_flag=1;
+    var lgd_net;
+run;
+proc glm data=work.lgd_twostage;
+    where high_lgd_flag=1;
+    model lgd_net = ;
+run;
+quit;
+data work.lgd_2stage;
+    set credit.lgd_ch13_set3; /* use ch13 because it contains pv_recovery_to_ead */
+    meaningful_recovery = (pv_recovery_to_ead >= 0.05);  /* 5%+ recovery */
+run;
+
+proc logistic data=work.lgd_2stage;
+    class collateral_type ead_bucket restructure_type / param=ref;
+    model meaningful_recovery(event='1') =
+        secured_flag collateral_to_ead_ratio collateral_gap_ratio
+        dpd_avg_last_12m months_90_plus_dpd
+        portfolio_mortgage region_high_risk restructure_flag;
+    output out=work.stage1_scored p=prob_recovery;
+run;
+proc glm data=work.stage1_scored(where=(meaningful_recovery=1));
+    class collateral_type ead_bucket restructure_type;
+    model lgd_net =
+        collateral_to_ead_ratio dpd_avg_last_12m months_90_plus_dpd
+        portfolio_mortgage region_high_risk restructure_flag;
+    output out=work.stage2_scored p=lgd_conditional;
+run;
+quit;
+
+Combine
+
+data credit.lgd_2stage_final;
+    merge work.stage1_scored(in=a) work.stage2_scored(in=b keep=contract_id lgd_conditional);
+    by contract_id;
+
+    if not b then lgd_conditional = 1; /* no meaningful recovery -> high loss */
+    lgd_pred_2stage = (1 - prob_recovery)*1 + prob_recovery*lgd_conditional;
+    lgd_pred_2stage = min(max(lgd_pred_2stage,0),1);
+run;
+proc casutil;
+    load data=credit.lgd_model_base_v1 casout="lgd_model_base_v1" outcaslib="CASUSER" replace;
+    promote casdata="lgd_model_base_v1" incaslib="CASUSER" outcaslib="CASUSER";
+quit;
+ods output ParameterEstimates=credit.lgd_model_params_v1;
+
+proc glm data=credit.lgd_model_base_v1;
+    model lgd_net =
+        under_collateral_flag
+        collateral_equipment
+        dpd_avg_last_12m
+        months_30_plus_dpd
+        portfolio_mortgage
+        region_high_risk;
+quit;
+ods output close;
+
+/* 1) Fit baseline GLM and score into a permanent table (no WORK dependency) */
+proc glm data=credit.lgd_model_base_v1;
+    model lgd_net =
+        under_collateral_flag
+        collateral_equipment
+        dpd_avg_last_12m
+        months_30_plus_dpd
+        portfolio_mortgage
+        region_high_risk
+    / solution;
+    output out=credit.lgd_glm_scored_v1 p=lgd_pred_ols r=lgd_resid_ols;
+run;
+quit;
+/* 2) Cap predictions (0..1) and create final score table */
+data credit.lgd_scores_v1;
+    set credit.lgd_glm_scored_v1;
+
+    lgd_pred_ols_capped = min(max(lgd_pred_ols, 0), 1);
+
+    model_run_id = "LGD_RUN_20260107_V1";
+    score_date   = today();
+    format score_date yymmdd10.;
+
+    keep contract_id cust_id default_date lgd_net
+         lgd_pred_ols lgd_pred_ols_capped
+         model_run_id score_date;
+run;
+
+/* Quick sanity */
+proc means data=credit.lgd_scores_v1 min p1 p50 p99 max mean;
+    var lgd_net lgd_pred_ols lgd_pred_ols_capped;
+run;
+/* 3) Model run log (must output a row) */
+data credit.lgd_model_run_log;
+    length model_run_id $40 base_table $40 model_type $20 notes $200 user_id $80;
+    model_run_id = "LGD_RUN_20260107_V1";
+    base_table   = "CREDIT.LGD_MODEL_BASE_V1";
+    model_type   = "OLS_GLM_CAPPED";
+    run_date     = today();
+    user_id      = symget('_clientuserid');
+    notes        = "OLS GLM on LGD. Predictions capped to [0,1]. Scored output saved to CREDIT.LGD_SCORES_V1.";
+    format run_date yymmdd10.;
+    output;
+run;
+
+proc print data=credit.lgd_model_run_log; run;
+
+data credit.lgd_validation_base;
+    set credit.lgd_scores_v1;
+
+    if default_date < '01JAN2023'd then sample = 'DEV';
+    else sample = 'OOT';
+run;
+
+proc freq data=credit.lgd_validation_base;
+    tables sample;
+run;
+
+data credit.lgd_error_calc;
+    set credit.lgd_validation_base;
+
+    abs_error = abs(lgd_net - lgd_pred_ols_capped);
+    sq_error  = (lgd_net - lgd_pred_ols_capped)**2;
+run;
+
+proc means data=credit.lgd_error_calc mean;
+    class sample;
+    var abs_error sq_error;
+run;
+
+ 
+Interpretation (Bank Standard)
+
+• MAE < 12% → acceptable
+• RMSE must not explode in OOT
+• OOT error > DEV by >20% → stability concern
+
+19.3 Calibration by Decile (Non-Negotiable)
+
+Validators always ask:
+
+“Does predicted LGD match observed LGD across risk bands?”
+
+SAS: Create LGD Prediction Deciles
+
+proc rank data=credit.lgd_validation_base
+          groups=10
+          out=credit.lgd_deciles;
+    var lgd_pred_ols_capped;
+    ranks lgd_decile;
+run;
+
+proc means data=credit.lgd_deciles mean;
+    class sample lgd_decile;
+    var lgd_net lgd_pred_ols_capped;
+run;
+proc means data=credit.lgd_validation_base mean;
+    class sample portfolio_mortgage under_collateral_flag;
+    var lgd_net lgd_pred_ols_capped;
+run;
+
+proc sort data=credit.lgd_scores_v1;          by contract_id; run;
+proc sort data=credit.lgd_ch15_model_step4;   by contract_id; run;
+
+data credit.lgd_downturn;
+    merge credit.lgd_scores_v1(in=a)
+          credit.lgd_ch15_model_step4(keep=contract_id portfolio_mortgage under_collateral_flag);
+    by contract_id;
+    if a;
+
+    downturn_factor = 1;
+
+    if portfolio_mortgage=1 and under_collateral_flag=0 then downturn_factor = 1.10;
+    else if portfolio_mortgage=1 and under_collateral_flag=1 then downturn_factor = 1.20;
+    else if portfolio_mortgage=0 and under_collateral_flag=0 then downturn_factor = 1.15;
+    else if portfolio_mortgage=0 and under_collateral_flag=1 then downturn_factor = 1.25;
+
+    lgd_downturn = min(lgd_pred_ols_capped * downturn_factor, 1);
+run;
+
+/* Quick verify */
+proc freq data=credit.lgd_downturn;
+    tables portfolio_mortgage*under_collateral_flag downturn_factor / missing;
+data credit.lgd_macro_stress;
+    set credit.lgd_downturn;
+
+    macro_overlay = 1;
+
+    if scenario = 'MILD_STRESS' then macro_overlay = 1.05;
+    else if scenario = 'SEVERE_STRESS' then macro_overlay = 1.15;
+
+    lgd_stressed = min(lgd_downturn * macro_overlay, 1);
+run;
+
+data credit.lgd_stress_run_log;
+    length model_run_id $40 scenario $20 notes $200;
+    model_run_id = "LGD_STRESS_2026_V1";
+    scenario = "SEVERE_STRESS";
+    run_date = today();
+    notes = "Downturn LGD applied using ratio-based multipliers and macro overlays";
+    format run_date yymmdd10.;
+run;
+data credit.lgd_scoring_base;
+    set credit.lgd_model_base_v1;
+
+    keep contract_id cust_id default_date
+         under_collateral_flag
+         collateral_equipment
+         dpd_avg_last_12m
+         months_30_plus_dpd
+         portfolio_mortgage
+         region_high_risk;
+run;
+
+data credit.lgd_model_coeff;
+    length variable $40;
+    input variable $ estimate;
+    datalines;
+Intercept                0.568707
+under_collateral_flag   -0.011934
+collateral_equipment     0.014084
+dpd_avg_last_12m        -0.000101
+months_30_plus_dpd       0.030832
+portfolio_mortgage       0.061923
+region_high_risk         0.000442
+;
+run;
+data credit.lgd_scored_v1;
+    set credit.lgd_scoring_base;
+
+    lgd_pred_ols =
+          0.568707
+        + (-0.011934 * under_collateral_flag)
+        + ( 0.014084 * collateral_equipment)
+        + (-0.000101 * dpd_avg_last_12m)
+        + ( 0.030832 * months_30_plus_dpd)
+        + ( 0.061923 * portfolio_mortgage)
+        + ( 0.000442 * region_high_risk);
+
+    /* Regulatory cap */
+    lgd_pred_ols_capped = min(max(lgd_pred_ols, 0), 1);
+run;
+data credit.lgd_scores_final;
+    set credit.lgd_scored_v1;
+
+    model_run_id = "LGD_RUN_2026_01_V1";
+    score_date   = today();
+    format score_date yymmdd10.;
+run;
+data credit.lgd_model_run_log;
+    length model_run_id $40 base_table $40 model_type $20 notes $200;
+
+    model_run_id = "LGD_RUN_2026_01_V1";
+    base_table   = "CREDIT.LGD_MODEL_BASE_V1";
+    model_type   = "OLS_GLM";
+    run_date     = today();
+    user_id      = symget('_clientuserid');
+    notes        = "Baseline LGD model. Approved by Model Risk.";
+
+    format run_date yymmdd10.;
+run;
+proc contents data=credit.lgd_scores_final; run;
+proc means data=credit.lgd_scores_final mean p50 p90; run;
+data credit.ecl_input;
+    set credit.lgd_scores_final;
+
+    lgd_base     = lgd_pred_ols_capped;
+    lgd_downturn = lgd_base * downturn_factor;
+    lgd_downturn = min(lgd_downturn, 1);
+run;
+proc freq data=credit.lgd_scoring_base_v1;
+    tables portfolio_mortgage under_collateral_flag collateral_type / missing;
+run;
+proc means data=credit.lgd_scores_final mean p50 p75 p90;
+    class score_date;
+    var lgd_pred_ols_capped;
+run;
+data credit.recovery_drift_base;
+    set credit.lgd_ch13_set3;
+    default_year = year(default_date);
+run;
+
+proc means data=credit.recovery_drift_base mean p50 p75;
+    class default_year;
+    var pv_recovery_to_ead;
+run;
+proc freq data=credit.lgd_scores_final;
+    tables restructure_flag score_date;
+run;
+
+proc means data=credit.lgd_scores_final mean;
+    class restructure_flag;
+    var lgd_pred_ols_capped;
+run;
+
+data credit.lgd_recalibrated;
+    set credit.lgd_scores_final;
+
+    lgd_recalibrated = min(max(lgd_pred_ols_capped + 0.03, 0), 1);
+run;
+proc sort data=credit.lgd_ch15_model_step4;  by contract_id; run;
+
+data credit.ecl_base_v1;
+    merge credit.lgd_scores_v1(in=a)
+          credit.lgd_ch15_model_step4(in=b keep=contract_id
+                                      portfolio_mortgage
+                                      under_collateral_flag
+                                      dpd_max_pre_default
+                                      months_90_plus_dpd
+                                      ead_at_default);
+    by contract_id;
+    if a;
+
+    /* ---- EAD (demo) ----
+       Use ead_at_default if available, else fallback to 1 */
+    ead_current  = coalesce(ead_at_default, 1);
+    ead_lifetime = ead_current;   /* demo simplification */
+run;
+
+Step 2 — Build IFRS 9 stage (demo but realistic)
+
+We’ll use a very common proxy:
+
+•	Stage 3 = default (months_90_plus_dpd >= 1 OR dpd_max_pre_default >= 90)
+•	Stage 2 = SICR (months_30_plus_dpd >= 3 or dpd_max_pre_default >= 30)
+•	Stage 1 otherwise
+
+
+SAS Code
+data credit.ecl_base_v1;
+    set credit.ecl_base_v1;
+
+    /* Stage rules (demo) */
+    if months_90_plus_dpd >= 1 or dpd_max_pre_default >= 90 then stage = 3;
+    else if dpd_max_pre_default >= 30 then stage = 2;
+    else stage = 1;
+run;
+
+proc freq data=credit.ecl_base_v1;
+    tables stage;
+run;
+data credit.ecl_base_v1;
+    set credit.ecl_base_v1;
+
+    /* Synthetic PDs (bank-style demo) */
+    if stage=1 then do; pd_12m = 0.020; pd_lifetime = 0.080; end;
+    else if stage=2 then do; pd_12m = 0.080; pd_lifetime = 0.250; end;
+    else if stage=3 then do; pd_12m = 1.000; pd_lifetime = 1.000; end;
+
+    /* Bound check */
+    pd_12m      = min(max(pd_12m,0),1);
+    pd_lifetime = min(max(pd_lifetime,0),1);
+run;
+
+proc sort data=credit.lgd_downturn; by contract_id; run;
+
+data credit.ecl_base_v1;
+    merge credit.ecl_base_v1(in=a)
+          credit.lgd_downturn(in=b keep=contract_id lgd_downturn);
+    by contract_id;
+    if a;
+
+    lgd_point = lgd_pred_ols_capped;
+
+    /* safety */
+    lgd_point    = min(max(lgd_point,0),1);
+    lgd_downturn = min(max(lgd_downturn,0),1);
+run;
+
+Step 5 — Compute ECL (IFRS 9 logic)
+
+data credit.ecl_engine_v1;
+    set credit.ecl_base_v1;
+
+    length ecl_type $12;
+
+    if stage=1 then do;
+        ecl = pd_12m * lgd_point * ead_current;
+        ecl_type = "STAGE_1";
+    end;
+    else if stage=2 then do;
+        ecl = pd_lifetime * lgd_point * ead_lifetime;
+        ecl_type = "STAGE_2";
+    end;
+    else if stage=3 then do;
+        ecl = pd_lifetime * lgd_downturn * ead_lifetime;
+        ecl_type = "STAGE_3";
+    end;
+
+run;
+
+proc means data=credit.ecl_engine_v1 mean p50 p90 sum;
+    class stage;
+    var ecl ead_current lgd_point lgd_downturn pd_12m pd_lifetime;
+run;
+proc summary data=credit.ecl_engine_v1 nway;
+    class stage;
+    var ecl ead_current;
+    output out=credit.ecl_summary_v1
+        sum(ecl)=ecl_total
+        sum(ead_current)=ead_total;
+run;
+
+proc print data=credit.ecl_summary_v1; run;
